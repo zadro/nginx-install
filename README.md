@@ -1,5 +1,10 @@
 # nginx-install
 
+[![License](https://img.shields.io/github/license/zadro/nginx-install?style=flat-square)](LICENSE)
+[![Last commit](https://img.shields.io/github/last-commit/zadro/nginx-install?style=flat-square)](https://github.com/zadro/nginx-install/commits/main)
+![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu-blue?style=flat-square)
+![Shell](https://img.shields.io/badge/shell-bash-4EAA25?style=flat-square&logo=gnubash&logoColor=white)
+
 A bare-bones Bash script to install **Nginx from source** with optional modules and **automatic GeoIP database updates**.
 
 ## Requirements
