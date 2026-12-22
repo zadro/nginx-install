@@ -27,8 +27,10 @@
 #     recommended file with its settings kept, and restored if the
 #     configuration test fails
 #   - sources are removed only after a successful install
-#   - every run fetches and builds every component from its pinned
-#     version; nothing is reused from a previous run
+#   - every run looks up the latest release of each component, shows it
+#     beside the installed version and asks before building
+#   - every run fetches and builds every component again; nothing is
+#     reused from a previous run
 #   - CRS is brought to CRS_VER on every run, after the new binary is
 #     running, and rolled back if the configuration test fails
 #   - every build writes /etc/nginx/build-manifest.txt with the exact
@@ -39,26 +41,17 @@ if [[ "$EUID" -ne 0 ]]; then
     exit 1
 fi
 
-# Define versions
-NGINX_MAINLINE_VER=1.31.11
-NGINX_STABLE_VER=1.30.9         # https://nginx.org/en/download.html
-OPENSSL_VER=4.1.1               # https://github.com/openssl/openssl/releases
-LIBMAXMINDDB_VER=1.14.1         # https://github.com/maxmind/libmaxminddb/releases
-# ngx_http_geoip2_module's last tag predates fixes on master; each run
-# builds the current master. The commit used is recorded in the build
-# manifest.
+# Versions are looked up on every run (see lookup_versions). To hold one,
+# for example to repeat on a second server what was tested on a first,
+# set it in the environment:
+#   CRS_VER=v4.32.0 bash nginx-install.sh
+# The names are NGINX_STABLE_VER, NGINX_MAINLINE_VER, OPENSSL_VER,
+# LIBMAXMINDDB_VER, MODSEC_VER, MODSEC_NGINX_VER, CRS_VER and VTS_VER.
+
+# ngx_http_geoip2_module's last tag predates fixes on master, and
+# ngx_brotli publishes no tags, so both build the current master. The
+# commits used are recorded in the build manifest.
 GEOIP2_REF=master               # https://github.com/leev/ngx_http_geoip2_module/commits/master
-
-# Pinned so a rebuild produces the same binary as the last one. Cloning
-# a branch tip means a rebuild six months from now silently ships
-# different code with no record of what changed.
-MODSEC_VER=v3.0.19              # https://github.com/owasp-modsecurity/ModSecurity/releases
-MODSEC_NGINX_VER=v1.0.6         # https://github.com/owasp-modsecurity/ModSecurity-nginx/releases
-CRS_VER=v4.32.0                 # https://github.com/coreruleset/coreruleset/releases
-VTS_VER=v0.2.7                  # https://github.com/vozlt/nginx-module-vts/releases
-
-# ngx_brotli publishes no tags; each run builds the current master. The
-# commit used is recorded in the build manifest.
 BROTLI_REF=master               # https://github.com/google/ngx_brotli/commits/master
 
 CRS_DIR=/opt/modsecurity-crs
@@ -131,6 +124,64 @@ merge_modsec_conf() {   # merge_modsec_conf CURRENT RECOMMENDED OUT
     fi
 }
 
+# Highest tag of a GitHub repository that matches a pattern, which leaves
+# out alpha, beta and release candidate tags.
+latest_tag() {   # latest_tag OWNER/REPO PATTERN
+    wget -q -O - "https://github.com/$1.git/info/refs?service=git-upload-pack" \
+        | grep -aoE 'refs/tags/[A-Za-z0-9._-]+' \
+        | sed 's|^refs/tags/||' \
+        | grep -E "^$2\$" \
+        | sort -V | tail -n 1
+}
+
+# nginx mainline releases have an odd second number, stable an even one.
+latest_nginx() {   # latest_nginx stable|mainline
+    local parity=0
+    [[ "$1" == 'mainline' ]] && parity=1
+    wget -q -O - https://nginx.org/en/download.html \
+        | grep -oE 'nginx-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz' \
+        | sed 's/^nginx-//; s/\.tar\.gz$//' \
+        | awk -F. -v p="$parity" '$2 % 2 == p' \
+        | sort -V | tail -n 1
+}
+
+# Fills in every version that was not set in the environment. Stops if one
+# cannot be found, rather than guessing.
+lookup_versions() {
+    local v='[0-9]+\.[0-9]+\.[0-9]+' name
+    echo "Looking up the latest releases..."
+    : "${NGINX_STABLE_VER:=$(latest_nginx stable)}"
+    : "${NGINX_MAINLINE_VER:=$(latest_nginx mainline)}"
+    : "${OPENSSL_VER:=$(latest_tag openssl/openssl "openssl-$v" | sed 's/^openssl-//')}"
+    : "${LIBMAXMINDDB_VER:=$(latest_tag maxmind/libmaxminddb "$v")}"
+    : "${MODSEC_VER:=$(latest_tag owasp-modsecurity/ModSecurity "v$v")}"
+    : "${MODSEC_NGINX_VER:=$(latest_tag owasp-modsecurity/ModSecurity-nginx "v$v")}"
+    : "${CRS_VER:=$(latest_tag coreruleset/coreruleset "v$v")}"
+    : "${VTS_VER:=$(latest_tag vozlt/nginx-module-vts "v$v")}"
+    for name in NGINX_STABLE_VER NGINX_MAINLINE_VER OPENSSL_VER LIBMAXMINDDB_VER \
+                MODSEC_VER MODSEC_NGINX_VER CRS_VER VTS_VER; do
+        if [[ -z "${!name}" ]]; then
+            echo "Could not look up $name. Check the connection, or set it yourself:"
+            echo "    $name=<version> bash $0"
+            exit 1
+        fi
+    done
+}
+
+# Version recorded by the last build, empty if there is none.
+installed_ver() {   # installed_ver KEY
+    awk -v k="$1:" '$1 == k {print ($2 == "system" || $2 == "not") ? "" : $2}' "$MANIFEST" 2>/dev/null
+}
+
+# One line of the confirmation table, flagging a change of major version.
+show_ver() {   # show_ver NAME INSTALLED NEW
+    local old=${2#v} new=${3#v} note=""
+    if [[ -n "$old" && "${old%%.*}" != "${new%%.*}" ]]; then
+        note="  <-- MAJOR version change"
+    fi
+    printf '   %-14s %-12s -> %s%s\n' "$1" "${2:--}" "$3" "$note"
+}
+
 # clear screen before starting
 clear
 echo ""
@@ -147,6 +198,8 @@ done
 
 case $OPTION in
     1)
+        echo ""
+        lookup_versions
         echo ""
         echo "This script will install Nginx with some optional modules."
         echo ""
@@ -248,7 +301,27 @@ case $OPTION in
             fi
         fi
         echo ""
-        read -n1 -r -p "Nginx is ready to be installed, press any key to continue..."
+        echo "Versions (installed -> to be built):"
+        show_ver nginx "$(installed_ver nginx)" "$NGINX_VER"
+        [[ "$SSL" = '2' ]] && show_ver OpenSSL "$(installed_ver openssl)" "$OPENSSL_VER"
+        if [[ "$GEOIP" = 'y' ]]; then
+            show_ver libmaxminddb "$(sed -n 's/.*(libmaxminddb \(.*\))$/\1/p' "$MANIFEST" 2>/dev/null)" "$LIBMAXMINDDB_VER"
+        fi
+        if [[ "$MODSEC" = 'y' ]]; then
+            show_ver ModSecurity "$(installed_ver libmodsec)" "$MODSEC_VER"
+            show_ver connector "$(installed_ver connector)" "$MODSEC_NGINX_VER"
+            [[ "$CRS_MANAGED" = 'y' ]] && show_ver CRS "$(installed_ver crs)" "$CRS_VER"
+        fi
+        [[ "$VTS" = 'y' ]] && show_ver VTS "$(installed_ver vts)" "$VTS_VER"
+        echo ""
+        CONFIRM=""
+        while [[ $CONFIRM != "y" && $CONFIRM != "n" ]]; do
+            read -r -p "Build and install these versions? [y/n]: " -e CONFIRM || exit 1
+        done
+        if [[ "$CONFIRM" != 'y' ]]; then
+            echo "Nothing was changed."
+            exit 0
+        fi
         echo ""
 
         # Start from a clean source tree.

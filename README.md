@@ -27,9 +27,17 @@ sudo ./nginx-install.sh
 - Simple and uncomplicated nginx install script.
 - Includes HTTP/3 module. 
 
+## Versions
+
+The script looks up the latest release of each component when it runs, shows it beside what is installed and asks before building. A new major release is flagged. To hold a version, set it when you run the script:
+
+```bash
+sudo CRS_VER=v4.32.0 MODSEC_VER=v3.0.19 ./nginx-install.sh
+```
+
 ## Upgrading an existing server
 
-Try an update on a test server first. ModSecurity 3.0.19, its nginx connector 1.0.6 and Core Rule Set 4.32.0 are stricter than earlier releases and can block traffic that passed before.
+Try an update on a test server first. ModSecurity 3.0.19, its nginx connector 1.0.6, Core Rule Set 4.32.0 and later are stricter than earlier releases and can block traffic that passed before.
 
 - `modsecurity.conf` is rebuilt from the new recommended file with your settings kept. The previous file is saved as `modsecurity.conf.bak-<date>`. A file with rules of its own is left as found.
 - `crs-setup.conf` is replaced by the new release's example and the old file is backed up. Keep local changes in `crs-overrides.conf`.
