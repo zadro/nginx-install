@@ -10,12 +10,10 @@ A bare-bones Bash script to install **Nginx from source** with optional modules 
 
 ## Installation
 
-Run the following commands to download and execute the script:
+Run this command to download and execute the script:
 
 ```bash
-wget https://raw.githubusercontent.com/zadro/nginx-install/refs/heads/main/nginx-install.sh
-chmod +x nginx-install.sh
-sudo ./nginx-install.sh
+wget -O nginx-install.sh https://raw.githubusercontent.com/zadro/nginx-install/refs/heads/main/nginx-install.sh && chmod +x nginx-install.sh && sudo ./nginx-install.sh
 ```
 
 ## Features
