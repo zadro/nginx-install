@@ -1,12 +1,6 @@
 # nginx-install
 
-A bare-bones Bash script to install **Nginx from source** with optional modules and **automatic GeoIP database updates**.
-
-## Requirements
-
-- Debian or Ubuntu with systemd
-- Root access
-- For GeoIP database updates: a MaxMind account, and `contrib` (Debian) enabled in your apt sources
+A bare-bones Bash script to install **Nginx from source** with optional modules and **GeoIP database updates via cron**.
 
 ## Installation
 
@@ -15,26 +9,16 @@ Run the following commands to download and execute the script:
 ```bash
 wget https://raw.githubusercontent.com/zadro/nginx-install/refs/heads/main/nginx-install.sh
 chmod +x nginx-install.sh
-sudo ./nginx-install.sh
+./nginx-install.sh
 ```
 
 ## Features
 - Installs **Nginx from source** with optional modules.
 - Supports **Brotli, ModSecurity, GeoIP2, and other modules**.
-- Configures **automatic GeoIP database updates** with the `geoipupdate` systemd timer.
-- Verifies source downloads and restores the previous build if the new one fails to start.
+- Configures **automatic GeoIP database updates** via cron.
 - Ensures a **clean, optimized, and lightweight build**.
 - Simple and uncomplicated nginx install script.
 - Includes HTTP/3 module. 
-
-## Upgrading an existing server
-
-Try an update on a test server first. ModSecurity 3.0.19, its nginx connector 1.0.6 and Core Rule Set 4.32.0 are stricter than earlier releases and can block traffic that passed before.
-
-- `modsecurity.conf` is never overwritten. Compare it with `/etc/nginx/modsec/modsecurity.conf-recommended` to pick up new rules.
-- `crs-setup.conf` is replaced by the new release's example and the old file is backed up. Keep local changes in `crs-overrides.conf`.
-- Custom allowed methods or HTTP versions need the pipe format, such as `|GET| |POST|`.
-- Servers built with an early 2025 version of this script: GeoIP databases now live in `/var/lib/GeoIP`, not `/opt/geoip`. Update any paths in your nginx config.
 
 ## Disclaimer
 This script is provided **"as is"**, without any warranties or guarantees.  
@@ -42,7 +26,7 @@ Always review the script before running it on a production server.
 
 ## Credits
 - Inspired by **[angristan/nginx-autoinstall](https://github.com/angristan/nginx-autoinstall)**.
-- Developed by **Dario Zadro** - [www.zadrosolutions.com](https://www.zadrosolutions.com).
+- Developed by **Dario Zadro** - [zadroweb.com](https://zadroweb.com).
 
 ## License
 Licensed under the **GNU General Public License v3.0**. See [LICENSE](LICENSE) for details.

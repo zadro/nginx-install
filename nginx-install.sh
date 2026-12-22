@@ -4,32 +4,15 @@
 # ====================================================================
 # Author: Dario Zadro
 # License: GNU General Public License v3.0
-# Website: https://www.zadrosolutions.com
+# Website: https://zadroweb.com
 # ====================================================================
-# This script installs Nginx from source with optional modules and
-# configures automatic GeoIP database updates.
+# This script installs Nginx from source with optional modules and 
+# configures automatic GeoIP database updates via cron.
 #
 # This project was inspired by https://github.com/angristan/nginx-autoinstall
 #
 # USE AT YOUR OWN RISK. This script is provided "as is," without any
 # warranties or guarantees. Always review before running in production.
-#
-# Build safety on update:
-#   - nginx (PGP signature) and OpenSSL (SHA-256) source archives are
-#     verified before use; the build stops on a failed check
-#   - the new binary is tested against the live configuration before it
-#     replaces /usr/sbin/nginx
-#   - the previous binary is kept as /usr/sbin/nginx.prev and restored
-#     automatically if the installed binary fails its test or start
-#   - libmodsecurity is backed up before it is replaced and restored if the
-#     run stops before the new nginx is running
-#   - sources are removed only after a successful install
-#   - every run fetches and builds every component from its pinned
-#     version; nothing is reused from a previous run
-#   - CRS is brought to CRS_VER on every run, after the new binary is
-#     running, and rolled back if the configuration test fails
-#   - every build writes /etc/nginx/build-manifest.txt with the exact
-#     versions and commits that went into the binary
 # ====================================================================
 if [[ "$EUID" -ne 0 ]]; then
     echo -e "Sorry, you need to run this as root"
@@ -37,61 +20,13 @@ if [[ "$EUID" -ne 0 ]]; then
 fi
 
 # Define versions
-NGINX_MAINLINE_VER=1.31.11
-NGINX_STABLE_VER=1.30.9         # https://nginx.org/en/download.html
-OPENSSL_VER=4.1.1               # https://github.com/openssl/openssl/releases
-LIBMAXMINDDB_VER=1.14.1         # https://github.com/maxmind/libmaxminddb/releases
-# ngx_http_geoip2_module's last tag predates fixes on master; each run
-# builds the current master. The commit used is recorded in the build
-# manifest.
-GEOIP2_REF=master               # https://github.com/leev/ngx_http_geoip2_module/commits/master
-
-# Pinned so a rebuild produces the same binary as the last one. Cloning
-# a branch tip means a rebuild six months from now silently ships
-# different code with no record of what changed.
-MODSEC_VER=v3.0.19              # https://github.com/owasp-modsecurity/ModSecurity/releases
-MODSEC_NGINX_VER=v1.0.6         # https://github.com/owasp-modsecurity/ModSecurity-nginx/releases
-CRS_VER=v4.32.0                 # https://github.com/coreruleset/coreruleset/releases
-VTS_VER=v0.2.7                  # https://github.com/vozlt/nginx-module-vts/releases
-
-# ngx_brotli publishes no tags; each run builds the current master. The
-# commit used is recorded in the build manifest.
-BROTLI_REF=master               # https://github.com/google/ngx_brotli/commits/master
-
-CRS_DIR=/opt/modsecurity-crs
-MODSEC_DIR=/etc/nginx/modsec
-SRC_DIR=/usr/local/src/nginx
-MANIFEST=/etc/nginx/build-manifest.txt
-REPO_RAW=https://raw.githubusercontent.com/zadro/nginx-install/refs/heads/main
-
+NGINX_MAINLINE_VER=1.27.4
+NGINX_STABLE_VER=1.26.3         # http://nginx.org/en/download.html
+OPENSSL_VER=3.4.1               # https://www.openssl.org/source/
+LIBMAXMINDDB_VER=1.10.0         # https://github.com/maxmind/libmaxminddb/releases
+GEOIP2_VER=3.4                  # https://github.com/leev/ngx_http_geoip2_module/releases
 MAXMINDKEY=""                   # Get key from maxmind.com
 MAXMINDID=""                    # Get ID from maxmind.com
-
-# Download to a temporary file and move it into place only when complete,
-# so a failed download never leaves an empty or partial file behind.
-fetch() {   # fetch URL DEST
-    local tmp
-    tmp=$(mktemp "$2.XXXXXX") || return 1
-    if wget -q -O "$tmp" "$1" && [[ -s "$tmp" ]]; then
-        chmod 644 "$tmp" && mv -f "$tmp" "$2"
-    else
-        rm -f "$tmp"
-        return 1
-    fi
-}
-
-# Puts the previous libmodsecurity back if the run stops after it was
-# replaced but before the new nginx is running.
-MODSEC_PREFIX=/usr/local/modsecurity
-MODSEC_SWAPPED=n
-restore_modsec() {
-    [[ "$MODSEC_SWAPPED" == 'y' && -d ${MODSEC_PREFIX}.prev ]] || return 0
-    echo "Restoring the previous libmodsecurity."
-    rm -rf "$MODSEC_PREFIX" && cp -a "${MODSEC_PREFIX}.prev" "$MODSEC_PREFIX"
-    ldconfig
-    MODSEC_SWAPPED=n
-}
-trap restore_modsec EXIT
 
 # clear screen before starting
 clear
@@ -139,38 +74,30 @@ case $OPTION in
             read -p "       Brotli [y/n]: " -e BROTLI
         done
         while [[ $GEOIP != "y" && $GEOIP != "n" ]]; do
-            read -p "       GeoIP2 module [y/n]: " -e GEOIP
+            read -p "       GeoIP (requires maxmind.com account) [y/n]: " -e GEOIP
         done
         if [[ "$GEOIP" = 'y' ]]; then
-            # The geoip2 module is built whenever GeoIP2 is selected. MaxMind
-            # credentials are only needed to configure geoipupdate: an
-            # account already in /etc/GeoIP.conf is reused, and a blank
-            # answer leaves database updates to whatever the host has.
-            if grep -qE '^AccountID[[:space:]]+[^0]' /etc/GeoIP.conf 2>/dev/null; then
-                echo "       MaxMind account found in /etc/GeoIP.conf, reusing it."
-                GEOIP_UPDATE=existing
+            read -p "       MaxMind Account ID (leave blank to skip GeoIP): " -e MAXMINDID
+            if [[ ! -z "$MAXMINDID" ]]; then
+                read -p "       MaxMind License Key: " -e MAXMINDKEY
+                if [[ -z "$MAXMINDKEY" ]]; then
+                    echo "No MaxMind License Key provided. GeoIP will be skipped."
+                    GEOIP="n"
+                fi
             else
-                read -p "       MaxMind Account ID for geoipupdate (blank to skip): " -e MAXMINDID
-                if [[ -n "$MAXMINDID" ]]; then
-                    read -p "       MaxMind License Key: " -e MAXMINDKEY
-                fi
-                if [[ -n "$MAXMINDID" && -n "$MAXMINDKEY" ]]; then
-                    GEOIP_UPDATE=new
-                else
-                    echo "       No MaxMind credentials: the geoip2 module is built, geoipupdate is not configured."
-                    GEOIP_UPDATE=n
-                fi
+                echo "No MaxMind Account ID provided. GeoIP will be skipped."
+                GEOIP="n"
             fi
-        fi
+        fi        
         while [[ $VTS != "y" && $VTS != "n" ]]; do
             read -p "       Virtual Traffic Status (might cause high CPU load) [y/n]: " -e VTS
         done
         while [[ $MODSEC != "y" && $MODSEC != "n" ]]; do
-            read -p "       ModSecurity (libmodsecurity $MODSEC_VER, connector $MODSEC_NGINX_VER) [y/n]: " -e MODSEC
+            read -p "       ModSecurity [y/n]: " -e MODSEC
         done
         while [[ $CERTBOT != "y" && $CERTBOT != "n" ]]; do
-            read -p "       Let's Encrypt Certbot (answer n if already installed) [y/n]: " -e CERTBOT
-        done
+            read -p "       Let's Encrypt Certbot [y/n]: " -e CERTBOT
+        done        
         echo ""
         echo "Choose your OpenSSL preference:"
         echo "   1) System's OpenSSL ($(openssl version | cut -c9-14))"
@@ -180,85 +107,38 @@ case $OPTION in
             read -p "Select an option [1-2]: " SSL
         done
         case $SSL in
-        1)
-            echo "Using system's OpenSSL ($(openssl version | cut -c9-14))"
-        ;;
-        2)
-            echo "Using OpenSSL ${OPENSSL_VER} from source"
-        ;;
-        *)
-            echo "SSL unspecified, fallback to system's OpenSSL ($(openssl version | cut -c9-14))"
-        ;;
+            1)
+            ;;
+            2)
+                OPENSSL=y
+            ;;
+            *)
+                echo "SSL unspecified, fallback to system's OpenSSL ($(openssl version | cut -c9-14))"
+            ;;
         esac
-        # CRS is managed by this script only where this script owns the
-        # layout: ${MODSEC_DIR}/rules is the symlink into ${CRS_DIR}, or it
-        # does not exist yet (fresh install). Any other layout, such as a
-        # rules directory or a link elsewhere, is left untouched.
-        CRS_MANAGED=n
-        if [[ "$MODSEC" = 'y' ]]; then
-            if [[ ! -e ${MODSEC_DIR}/rules && ! -L ${MODSEC_DIR}/rules ]]; then
-                CRS_MANAGED=y
-            elif [[ -L ${MODSEC_DIR}/rules && "$(readlink ${MODSEC_DIR}/rules)" == "${CRS_DIR}/rules" ]]; then
-                CRS_MANAGED=y
-            fi
-            echo ""
-            if [[ "$CRS_MANAGED" = 'y' ]]; then
-                echo "CRS: managed by this script (${CRS_DIR}, brought to ${CRS_VER})."
-            else
-                echo "CRS: ${MODSEC_DIR}/rules is not this script's link into ${CRS_DIR}."
-                echo "     The rule set and its configuration files are left untouched."
-            fi
-        fi
         echo ""
         read -n1 -r -p "Nginx is ready to be installed, press any key to continue..."
         echo ""
 
-        # Start from a clean source tree.
-        rm -rf "$SRC_DIR"
-        mkdir -p "$SRC_DIR/modules"
+        # Cleanup
+        # The directory should be deleted at the end of the script, but in case it fails
+        rm -r /usr/local/src/nginx/ >> /dev/null 2>&1
+        mkdir -p /usr/local/src/nginx/modules
 
-        # Install essential build dependencies.
-        # nginx uses PCRE2 (libpcre2-dev); the old libpcre3 packages are
-        # not required.
+        # Install essential build dependencies
         apt-get update
-        apt-get install -y build-essential ca-certificates wget curl gnupg \
-            libpcre2-dev libssl-dev zlib1g-dev \
+        apt-get install -y build-essential ca-certificates wget curl \
+            libpcre3 libpcre3-dev libssl-dev zlib1g-dev \
             autoconf automake libtool git cmake || {
                 echo "Error installing dependencies"
                 exit 1
             }
 
-        # The configure flags below set --user=nginx --group=nginx. On a
-        # fresh machine the account does not exist and nginx would fail
-        # to start. nginx.conf sets `user www-data www-data;` at runtime,
-        # which overrides this; the account is a valid fallback only.
-        if ! id -u nginx >/dev/null 2>&1; then
-            useradd -r -s /usr/sbin/nologin -d /var/cache/nginx -M nginx
-        fi
-
-        # nginx.conf and the logrotate file are put in place only when
-        # missing, so an update never overwrites them. This runs before
-        # certbot, which pulls in the distribution's nginx package: files
-        # that already exist are kept.
-        mkdir -p /etc/nginx /etc/logrotate.d
-        if [[ ! -e /etc/nginx/nginx.conf ]]; then
-            fetch "${REPO_RAW}/nginx.conf" /etc/nginx/nginx.conf \
-                || { echo "nginx.conf download failed"; exit 1; }
-            # Without the module, nginx rejects the brotli directives.
-            if [[ "$BROTLI" != 'y' ]]; then
-                sed -i '/# Brotli Settings/,/image\/svg+xml;/d' /etc/nginx/nginx.conf
-            fi
-        fi
-        if [[ ! -s /etc/logrotate.d/nginx ]]; then
-            fetch "${REPO_RAW}/nginx-logrotate" /etc/logrotate.d/nginx \
-                || { echo "logrotate file download failed"; exit 1; }
-        fi
-
         # Install certbot if selected
         if [[ "$CERTBOT" = 'y' ]]; then
-            # Prevent nginx start errors!
-            systemctl mask nginx
-            apt-get install -y -o Dpkg::Options::=--force-confold python3-certbot-nginx || {
+        # Prevent nginx start errors!
+        systemctl mask nginx
+            apt-get install -y python3-certbot-nginx || {
                 echo "Error installing certbot"
                 exit 1
             }
@@ -266,7 +146,7 @@ case $OPTION in
             echo "You can now use 'certbot --nginx' to obtain and configure SSL certificates."
         fi
 
-        # ModSecurity dependencies
+        #Modsec dependencies
         if [[ "$MODSEC" = 'y' ]]; then
             apt-get install -y libcurl4-openssl-dev liblmdb-dev libyajl-dev pkgconf libxml2-dev libxslt1-dev || {
                 echo "Error installing dependencies"
@@ -274,301 +154,147 @@ case $OPTION in
             }
         fi
 
-        # Brotli
+        #Brotli
         if [[ "$BROTLI" = 'y' ]]; then
             apt-get install -y libbrotli-dev || {
                 echo "Error installing dependencies"
                 exit 1
             }
 
-            cd "$SRC_DIR/modules" || exit 1
-            git clone https://github.com/google/ngx_brotli || exit 1
-            cd ngx_brotli || exit 1
-            git checkout --quiet "${BROTLI_REF}" || { echo "Brotli ref ${BROTLI_REF} not found"; exit 1; }
-            git submodule update --init --recursive || exit 1
-            BROTLI_COMMIT=$(git rev-parse HEAD)
+            cd /usr/local/src/nginx/modules || exit 1
+            git clone https://github.com/google/ngx_brotli
+            cd ngx_brotli/deps/brotli || exit 1
+            git submodule update --init --recursive
         fi
 
         # GeoIP
         # SEE maxmind.com to obtain key
+        # GeoIP
         if [[ "$GEOIP" == 'y' ]]; then
-            cd "$SRC_DIR/modules" || exit 1
+            if grep -q "main contrib" /etc/apt/sources.list; then
+                    echo "main contrib already in sources.list... Skipping"
+            else
+                    sed -i "s/main/main contrib/g" /etc/apt/sources.list
+            fi
+            apt-get update
+            apt-get install -y geoipupdate
+
+            cd /usr/local/src/nginx/modules || exit 1
             # install libmaxminddb
-            wget -q https://github.com/maxmind/libmaxminddb/releases/download/${LIBMAXMINDDB_VER}/libmaxminddb-${LIBMAXMINDDB_VER}.tar.gz || exit 1
-            tar xaf libmaxminddb-${LIBMAXMINDDB_VER}.tar.gz || exit 1
+            wget https://github.com/maxmind/libmaxminddb/releases/download/${LIBMAXMINDDB_VER}/libmaxminddb-${LIBMAXMINDDB_VER}.tar.gz
+            tar xaf libmaxminddb-${LIBMAXMINDDB_VER}.tar.gz
             cd libmaxminddb-${LIBMAXMINDDB_VER}/ || exit 1
             ./configure
-            make -j "$(nproc)" || exit 1
-            make install || exit 1
+            make -j "$(nproc)"
+            make install
             ldconfig
 
             cd ../ || exit 1
-            git clone --quiet https://github.com/leev/ngx_http_geoip2_module || exit 1
-            git -C ngx_http_geoip2_module checkout --quiet "${GEOIP2_REF}" \
-                || { echo "geoip2 ref ${GEOIP2_REF} not found"; exit 1; }
-            GEOIP2_COMMIT=$(git -C ngx_http_geoip2_module rev-parse HEAD)
-        fi
+            wget https://github.com/leev/ngx_http_geoip2_module/archive/${GEOIP2_VER}.tar.gz
+            tar xaf ${GEOIP2_VER}.tar.gz
 
-        # geoipupdate, only when MaxMind credentials exist or were given.
-        if [[ "$GEOIP" == 'y' && "$GEOIP_UPDATE" != 'n' ]]; then
-            # NOTE: geoipupdate lives in contrib. Ensure contrib is enabled in
-            # your apt sources before running, or this install will fail.
-            # Provides /usr/bin/geoipupdate, a placeholder /etc/GeoIP.conf
-            # (AccountID 0), and an enabled systemd timer + service.
-            # See: /lib/systemd/system/geoipupdate.{timer,service}
-            # The service runs ProtectSystem=strict with
-            # ReadWritePaths=/var/lib/GeoIP/, so databases MUST live there.
-            apt-get install -y geoipupdate || {
-                echo "Error installing geoipupdate. Is contrib enabled in apt sources?"
-                exit 1
-            }
-
-            # Config for the geoipupdate package installed above.
-            # DatabaseDirectory is intentionally omitted: the Debian default
-            # is /var/lib/GeoIP, which is the only path the packaged service
-            # unit is permitted to write to.
-            conf="/etc/GeoIP.conf"
-            if [[ "$GEOIP_UPDATE" = 'existing' ]] || grep -qE '^AccountID[[:space:]]+[^0]' "$conf" 2>/dev/null; then
-                echo "$conf already configured... Skipping"
+            mkdir geoip-db
+            cd geoip-db || exit 1
+            # - Download GeoLite2 databases using license key
+            # - Apply the correct, dated filename inside the checksum file to each download instead of a generic filename
+            # - Perform all checksums
+            GEOIP2_URLS=( \
+            "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-ASN&license_key="$MAXMINDKEY"&suffix=tar.gz" \
+            "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-City&license_key="$MAXMINDKEY"&suffix=tar.gz" \
+            "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-Country&license_key="$MAXMINDKEY"&suffix=tar.gz" \
+            )
+            if [[ ! -d /opt/geoip ]]; then
+                for GEOIP2_URL in "${GEOIP2_URLS[@]}"; do
+                    echo "=== FETCHING ==="
+                    echo $GEOIP2_URL
+                    wget -O sha256 "$GEOIP2_URL.sha256"
+                    GEOIP2_FILENAME=$(cat sha256 | awk '{print $2}')
+                    mv sha256 "$GEOIP2_FILENAME.sha256"
+                    wget -O "$GEOIP2_FILENAME" "$GEOIP2_URL"
+                    echo "=== CHECKSUM ==="
+                    sha256sum -c "$GEOIP2_FILENAME.sha256"
+                done
+                tar -xf GeoLite2-ASN_*.tar.gz
+                tar -xf GeoLite2-City_*.tar.gz
+                tar -xf GeoLite2-Country_*.tar.gz
+                mkdir /opt/geoip
+                cd GeoLite2-ASN_*/ || exit 1
+                mv GeoLite2-ASN.mmdb /opt/geoip/
+                cd ../ || exit 1
+                cd GeoLite2-City_*/ || exit 1
+                mv GeoLite2-City.mmdb /opt/geoip/
+                cd ../ || exit 1
+                cd GeoLite2-Country_*/ || exit 1
+                mv GeoLite2-Country.mmdb /opt/geoip/
             else
-                # Anchor to ^# so the instructional comment above these lines
-                # (which also contains the placeholder text) is left alone.
-                sed -i "s|^# AccountID YOUR_ACCOUNT_ID_HERE|AccountID ${MAXMINDID}|" "$conf"
-                sed -i "s|^# LicenseKey YOUR_LICENSE_KEY_HERE|LicenseKey ${MAXMINDKEY}|" "$conf"
-                sed -i "s|^EditionIDs .*|EditionIDs GeoLite2-ASN GeoLite2-City GeoLite2-Country|" "$conf"
-
-                if ! grep -qE '^AccountID[[:space:]]+[^0]' "$conf"; then
-                    echo "WARNING: could not set AccountID in $conf. Template may have"
-                    echo "changed. Edit it manually before geoipupdate will run."
-                fi
+                echo -e "GeoLite2 database files exists... Skipping download"
             fi
-            chown root:root "$conf"
-            chmod 600 "$conf"
-
-            # Populate now so the databases exist at install time. The
-            # packaged timer owns the ongoing schedule.
-            geoipupdate -v || echo "geoipupdate failed, check credentials in $conf"
-            systemctl enable --now geoipupdate.timer 2>/dev/null \
-                || echo "No packaged geoipupdate.timer found, schedule manually"
+            # Download GeoIP.conf for use with geoipupdate
+            if [[ ! -f /usr/local/etc/GeoIP.conf ]]; then
+                cd /usr/local/etc || exit 1
+                wget https://raw.githubusercontent.com/zadro/nginx-install/refs/heads/main/GeoIP.conf
+                sed -i "s/YOUR_ACCOUNT_ID_HERE/${MAXMINDID}/g" GeoIP.conf
+                sed -i "s/YOUR_LICENSE_KEY_HERE/${MAXMINDKEY}/g" GeoIP.conf
+            else
+                echo -e "GeoIP.conf file exists... Skipping"
+            fi
+            # Always create or overwrite /etc/cron.d/geoipupdate with the correct cron job for /usr/local
+            echo -e "47 6 * * 3 root test -x /usr/bin/geoipupdate && (grep -q '^AccountID .*[^0]\+' /etc/GeoIP.conf || grep -q '^AccountID .*[^0]\+' /usr/local/etc/GeoIP.conf) && test ! -d /run/systemd/system && /usr/bin/geoipupdate" > /etc/cron.d/geoipupdate
+            # Ensure correct permissions
+            chmod 644 /etc/cron.d/geoipupdate
+            echo -e "geoipupdate crontab file has been created/updated successfully."
         fi
 
-        # OpenSSL from source, verified against the release's SHA-256 file.
-        if [[ "$SSL" = '2' ]]; then
-            cd "$SRC_DIR/modules" || exit 1
-            OSSL_URL="https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz"
-            wget -q "$OSSL_URL" || { echo "OpenSSL download failed"; exit 1; }
-            wget -q "${OSSL_URL}.sha256" || { echo "OpenSSL checksum download failed"; exit 1; }
-            OSSL_WANT=$(awk '{print $1}' "openssl-${OPENSSL_VER}.tar.gz.sha256")
-            OSSL_HAVE=$(sha256sum "openssl-${OPENSSL_VER}.tar.gz" | awk '{print $1}')
-            if [[ -z "$OSSL_WANT" || "$OSSL_WANT" != "$OSSL_HAVE" ]]; then
-                echo "OpenSSL checksum mismatch. Stopping."
-                exit 1
-            fi
-            tar xaf "openssl-${OPENSSL_VER}.tar.gz" || exit 1
+        # OpenSSL
+        if [[ "$OPENSSL" = 'y' ]]; then
+            cd /usr/local/src/nginx/modules || exit 1
+            wget https://www.openssl.org/source/openssl-${OPENSSL_VER}.tar.gz
+            tar xaf openssl-${OPENSSL_VER}.tar.gz
+            cd openssl-${OPENSSL_VER}
+            ./config
         fi
 
-        # ModSecurity library, built from the pinned tag on every run.
-        # Submodules are fetched recursively: mbedTLS (from v3.0.15) carries
-        # nested submodules of its own.
+        # ModSecurity
         if [[ "$MODSEC" == 'y' ]]; then
-            cd "$SRC_DIR/modules" || exit 1
-            git clone --depth 1 -b ${MODSEC_VER} --single-branch https://github.com/owasp-modsecurity/ModSecurity || exit 1
+            cd /usr/local/src/nginx/modules || exit 1
+            git clone --depth 1 -b v3/master --single-branch https://github.com/owasp-modsecurity/ModSecurity
             cd ModSecurity || exit 1
-            git submodule update --init --recursive || { echo "libmodsecurity submodules failed"; exit 1; }
-            ./build.sh || { echo "libmodsecurity build.sh failed"; exit 1; }
-            ./configure || { echo "libmodsecurity configure failed, see $SRC_DIR/modules/ModSecurity/config.log"; exit 1; }
-            make -j "$(nproc)" || { echo "libmodsecurity build failed"; exit 1; }
-            if [[ -d $MODSEC_PREFIX ]]; then
-                rm -rf "${MODSEC_PREFIX}.prev"
-                cp -a "$MODSEC_PREFIX" "${MODSEC_PREFIX}.prev" || { echo "libmodsecurity backup failed"; exit 1; }
-                MODSEC_SWAPPED=y
-            fi
-            make install || { echo "libmodsecurity install failed"; exit 1; }
+            git submodule init
+            git submodule update
+            ./build.sh
+            ./configure
+            make -j "$(nproc)"
+            make install
 
-            mkdir -p ${MODSEC_DIR}
-
-            MODSEC_RAW=https://raw.githubusercontent.com/owasp-modsecurity/ModSecurity/${MODSEC_VER}
-
-            # An earlier version of this script could save a GitHub web page
-            # under these names. Move any such file aside.
-            for f in modsecurity.conf unicode.mapping; do
-                if grep -qi '<!DOCTYPE html' "${MODSEC_DIR}/$f" 2>/dev/null; then
-                    echo "${MODSEC_DIR}/$f is a web page, not a config file. Moved to $f.broken"
-                    mv "${MODSEC_DIR}/$f" "${MODSEC_DIR}/$f.broken"
-                fi
-            done
-
-            # The upstream file is named modsecurity.conf-recommended; it is
-            # saved as modsecurity.conf and switched out of DetectionOnly.
-            if [[ ! -s ${MODSEC_DIR}/modsecurity.conf ]]; then
-                NEW=${MODSEC_DIR}/modsecurity.conf.new
-                fetch "${MODSEC_RAW}/modsecurity.conf-recommended" "$NEW" \
-                    || { echo "modsecurity.conf download failed"; exit 1; }
-                sed -i 's/^SecRuleEngine DetectionOnly/SecRuleEngine On/' "$NEW"
-                # The audit log path is commented in the recommended file.
-                sed -i 's|^SecAuditLog .*|SecAuditLog /var/log/modsec_audit.log|' "$NEW"
-                grep -q '^SecRuleEngine On' "$NEW" || { echo "Could not enable SecRuleEngine in $NEW"; exit 1; }
-                mv "$NEW" ${MODSEC_DIR}/modsecurity.conf
+            if [[ ! -d /etc/nginx/modsec ]]; then
+            mkdir /etc/nginx/modsec
+                wget -P /etc/nginx/modsec/ https://github.com/owasp-modsecurity/ModSecurity/blob/v3/master/modsecurity.conf-recommended
+                wget -P /etc/nginx/modsec/ https://github.com/owasp-modsecurity/ModSecurity/blob/v3/master/unicode.mapping
+                mv /etc/nginx/modsec/modsecurity.conf-recommended /etc/nginx/modsec/modsecurity.conf
+                sed -i 's/SecRuleEngine DetectionOnly/SecRuleEngine On/' /etc/nginx/modsec/modsecurity.conf
             else
-                # Kept as it is. The current recommended file is saved beside
-                # it, because new releases add rules that belong in it.
-                fetch "${MODSEC_RAW}/modsecurity.conf-recommended" ${MODSEC_DIR}/modsecurity.conf-recommended \
-                    && echo "modsecurity.conf kept. Compare it with ${MODSEC_DIR}/modsecurity.conf-recommended"
+                    echo -e "Modsec directory exists... Skipping download"
             fi
-            if [[ ! -s ${MODSEC_DIR}/unicode.mapping ]]; then
-                fetch "${MODSEC_RAW}/unicode.mapping" ${MODSEC_DIR}/unicode.mapping \
-                    || { echo "unicode.mapping download failed"; exit 1; }
-            fi
-
-            # CRS layout: only where this script manages it (see CRS_MANAGED).
-            if [[ "$CRS_MANAGED" = 'y' ]]; then
-                # --- OWASP Core Rule Set ---------------------------------
-                # Kept as a git checkout in /opt, and local edits show up in
-                # `git status`. A fresh install clones CRS_VER here; an existing
-                # checkout is brought to CRS_VER at the end of the run, once the
-                # new binary is running (see "CRS update" below).
-                # rules/ and plugins/ are symlinked into ${MODSEC_DIR} so the
-                # Include paths stay stable across CRS versions.
-                if [[ ! -d ${CRS_DIR} ]]; then
-                    git clone --depth 1 -b ${CRS_VER} --single-branch \
-                        https://github.com/coreruleset/coreruleset ${CRS_DIR} || exit 1
-                fi
-
-                ln -sfn ${CRS_DIR}/rules   ${MODSEC_DIR}/rules
-                ln -sfn ${CRS_DIR}/plugins ${MODSEC_DIR}/plugins
-
-                if [[ ! -f ${MODSEC_DIR}/crs-setup.conf ]]; then
-                    cp ${CRS_DIR}/crs-setup.conf.example ${MODSEC_DIR}/crs-setup.conf
-                else
-                    echo "crs-setup.conf exists... Skipping"
-                fi
-
-                # Site-wide CRS tuning. Separate from crs-setup.conf so a CRS
-                # upgrade can replace that file without losing local changes.
-                if [[ ! -f ${MODSEC_DIR}/crs-overrides.conf ]]; then
-                    cat > ${MODSEC_DIR}/crs-overrides.conf <<'CRSOVR'
-# CRS overrides. Loaded AFTER crs-setup.conf, BEFORE the rules.
-#
-# Anomaly score thresholds live here rather than in crs-setup.conf so a
-# CRS upgrade can replace that file without losing local tuning.
-#
-# CRS defaults: crs-setup.conf.example, rule 900110. Change them only
-# from evidence in the audit log. A higher threshold hides real
-# detections as effectively as it hides false positives.
-#
-# SecAction \
-#     "id:900110,\
-#     phase:1,\
-#     pass,\
-#     t:none,\
-#     nolog,\
-#     tag:'OWASP_CRS',\
-#     setvar:tx.inbound_anomaly_score_threshold=<value>,\
-#     setvar:tx.outbound_anomaly_score_threshold=<value>"
-CRSOVR
-                fi
-
-                # Per-application rule exclusions.
-                if [[ ! -f ${MODSEC_DIR}/custom_rules.conf ]]; then
-                    cat > ${MODSEC_DIR}/custom_rules.conf <<'CUSTOM'
-# Per-application rule exclusions. ALL ModSecurity exclusions live in
-# this file.
-#
-# Loaded BEFORE rules/*.conf (see main.conf). Write exclusions as
-# phase 1 or phase 2 rules using ctl: actions, which take effect at
-# request time:
-#   SecRule REQUEST_URI "@beginsWith /path" \
-#       "id:3001,phase:1,pass,nolog,ctl:ruleRemoveById=932235"
-#
-# Use IDs in the 1000-9999 range to avoid colliding with CRS.
-#
-# Prefer, in order: removing one target, removing specific rule IDs on
-# the narrowest path, and only then removing 949110 (all inbound
-# blocking) on an authenticated endpoint.
-#   SecRuleUpdateTargetById 942550 "!REQUEST_COOKIES:example_cookie"
-CUSTOM
-                fi
-
-                # Include order matters and is the reason this file exists
-                # rather than a glob.
-                #
-                # custom_rules.conf loads BEFORE rules/*.conf so its phase 1
-                # ctl: rules run before CRS evaluates anything. Moving it
-                # after the rules can stop those exclusions from applying.
-                if [[ ! -f ${MODSEC_DIR}/main.conf ]]; then
-                    cat > ${MODSEC_DIR}/main.conf <<MAINCONF
-Include ${MODSEC_DIR}/modsecurity.conf
-Include ${MODSEC_DIR}/crs-setup.conf
-Include ${MODSEC_DIR}/crs-overrides.conf
-Include ${MODSEC_DIR}/custom_rules.conf
-Include ${MODSEC_DIR}/plugins/*.conf
-Include ${MODSEC_DIR}/rules/*.conf
-MAINCONF
-                else
-                    echo "main.conf exists... Skipping"
-                fi
-
-            else
-                echo "CRS layout left as found (${MODSEC_DIR}/rules is not managed by this script)."
-            fi
-
-            # Logrotate for the audit log.
-            if [[ ! -f /etc/logrotate.d/modsecurity ]]; then
-                cat > /etc/logrotate.d/modsecurity <<'MODSECROT'
-/var/log/modsec_audit.log {
-    weekly
-    rotate 4
-    compress
-    delaycompress
-    missingok
-    notifempty
-    create 0640 root root
-    sharedscripts
-    postrotate
-        systemctl reload nginx > /dev/null 2>&1 || true
-    endscript
-}
-MODSECROT
-            fi
-
-            echo ""
-            echo "libmodsecurity ${MODSEC_VER} built and installed."
-            if [[ "$CRS_MANAGED" = 'y' ]]; then
-                echo "CRS is brought to ${CRS_VER} at the end of the run, once the new nginx is running."
-            else
-                echo "CRS: existing rule set and configuration left as found."
-            fi
-            echo "Enable it per-server or globally in nginx.conf with:"
-            echo "    modsecurity on;"
-            echo "    modsecurity_rules_file ${MODSEC_DIR}/main.conf;"
-            echo ""
         fi
 
-        # Download nginx over https and verify its PGP signature against
-        # the developer keys published on nginx.org. A failed check stops
-        # the build before nginx is compiled or installed.
-        cd "$SRC_DIR" || exit 1
-        wget -q "https://nginx.org/download/nginx-${NGINX_VER}.tar.gz" || { echo "nginx download failed"; exit 1; }
-        wget -q "https://nginx.org/download/nginx-${NGINX_VER}.tar.gz.asc" || { echo "nginx signature download failed"; exit 1; }
-        GNUPGHOME=$(mktemp -d)
-        export GNUPGHOME
-        for k in arut pluknet thresh sb nginx_signing; do
-            curl -fsS "https://nginx.org/keys/${k}.key" | gpg --batch --quiet --import 2>/dev/null || true
-        done
-        if ! gpg --batch --verify "nginx-${NGINX_VER}.tar.gz.asc" "nginx-${NGINX_VER}.tar.gz" 2>/dev/null; then
-            echo "nginx signature verification FAILED. Stopping."
-            rm -rf "$GNUPGHOME"
-            exit 1
-        fi
-        rm -rf "$GNUPGHOME"
-        unset GNUPGHOME
-        tar xzf "nginx-${NGINX_VER}.tar.gz" || exit 1
+        # Download and extract of Nginx source code
+        cd /usr/local/src/nginx/ || exit 1
+        wget -qO- http://nginx.org/download/nginx-${NGINX_VER}.tar.gz | tar zxf -
+        cd nginx-${NGINX_VER}
 
-        cd "$SRC_DIR/nginx-${NGINX_VER}" || exit 1
+        # As the default nginx.conf does not work, we download a clean and working conf from my GitHub.
+        # We do it only if it does not already exist, so that it is not overriten if Nginx is being updated
+        if [[ ! -e /etc/nginx/nginx.conf ]]; then
+            mkdir -p /etc/nginx
+            cd /etc/nginx || exit 1
+            wget https://raw.githubusercontent.com/zadro/nginx-install/refs/heads/main/nginx.conf
+        fi
+        cd /usr/local/src/nginx/nginx-${NGINX_VER} || exit 1
 
         NGINX_MODULES="--with-compat \
         --with-threads \
         --with-file-aio \
+        --with-compat \
         --with-http_addition_module \
         --with-http_auth_request_module \
         --with-http_ssl_module \
@@ -591,35 +317,26 @@ MODSECROT
 
         # Optional modules
         if [[ "$BROTLI" = 'y' ]]; then
-            NGINX_MODULES=$(echo "$NGINX_MODULES"; echo "--add-module=$SRC_DIR/modules/ngx_brotli")
+            NGINX_MODULES=$(echo "$NGINX_MODULES"; echo "--add-module=/usr/local/src/nginx/modules/ngx_brotli")
         fi
 
         if [[ "$GEOIP" = 'y' ]]; then
-            NGINX_MODULES=$(echo "$NGINX_MODULES"; echo "--add-module=$SRC_DIR/modules/ngx_http_geoip2_module")
+            NGINX_MODULES=$(echo "$NGINX_MODULES"; echo "--add-module=/usr/local/src/nginx/modules/ngx_http_geoip2_module-${GEOIP2_VER}")
+        fi
+
+        if [[ "$OPENSSL" = 'y' ]]; then
+            NGINX_MODULES=$(echo "$NGINX_MODULES"; echo "--with-openssl=/usr/local/src/nginx/modules/openssl-${OPENSSL_VER}")
         fi
 
         if [[ "$MODSEC" = 'y' ]]; then
-            git clone --depth 1 --quiet -b ${MODSEC_NGINX_VER} --single-branch \
-                https://github.com/owasp-modsecurity/ModSecurity-nginx.git \
-                "$SRC_DIR/modules/ModSecurity-nginx" || exit 1
-            NGINX_MODULES=$(echo "$NGINX_MODULES"; echo "--add-module=$SRC_DIR/modules/ModSecurity-nginx")
+            git clone --depth 1 --quiet https://github.com/SpiderLabs/ModSecurity-nginx.git /usr/local/src/nginx/modules/ModSecurity-nginx
+            NGINX_MODULES=$(echo "$NGINX_MODULES"; echo --add-module=/usr/local/src/nginx/modules/ModSecurity-nginx)
         fi
 
         # See https://github.com/vozlt/nginx-module-vts for setup
         if [[ "$VTS" = 'y' ]]; then
-            git clone --depth 1 --quiet -b ${VTS_VER} --single-branch \
-                https://github.com/vozlt/nginx-module-vts.git \
-                "$SRC_DIR/modules/nginx-module-vts" || exit 1
-            NGINX_MODULES=$(echo "$NGINX_MODULES"; echo "--add-module=$SRC_DIR/modules/nginx-module-vts")
-        fi
-
-        # OpenSSL configure flags
-        if [[ "$SSL" = '2' ]]; then
-            OPENSSL_FLAGS="--with-openssl=$SRC_DIR/modules/openssl-${OPENSSL_VER} \
-            --with-cc-opt=-Wno-deprecated-declarations \
-            --with-ld-opt=-L$SRC_DIR/modules/openssl-${OPENSSL_VER}"
-        else
-            OPENSSL_FLAGS="--with-cc-opt=-Wno-deprecated-declarations"
+            git clone --depth 1 --quiet https://github.com/vozlt/nginx-module-vts.git /usr/local/src/nginx/modules/nginx-module-vts
+            NGINX_MODULES=$(echo "$NGINX_MODULES"; echo --add-module=/usr/local/src/nginx/modules/nginx-module-vts)
         fi
 
         ./configure --prefix=/etc/nginx \
@@ -637,128 +354,61 @@ MODSECROT
             --http-scgi-temp-path=/var/cache/nginx/scgi_temp \
             --user=nginx \
             --group=nginx \
-            --with-pcre-jit \
-            $OPENSSL_FLAGS \
-            $NGINX_MODULES || { echo "configure failed. Sources kept in $SRC_DIR."; exit 1; }
+            --with-cc-opt=-Wno-deprecated-declarations \
+            $NGINX_MODULES
 
-        make -j "$(nproc)" || { echo "build failed. Sources kept in $SRC_DIR."; exit 1; }
-
-        # Nginx's cache directory is not created by default
-        mkdir -p /var/cache/nginx
-
-        # Test the new binary against the live configuration before it
-        # replaces anything. Skipped on a first install (no config yet).
-        if [[ -e /etc/nginx/nginx.conf && -x /usr/sbin/nginx ]]; then
-            if ! ./objs/nginx -t -c /etc/nginx/nginx.conf; then
-                echo "New binary fails the config test. The running nginx was not replaced."
-                echo "Sources kept in $SRC_DIR."
-                exit 1
-            fi
-            cp -a /usr/sbin/nginx /usr/sbin/nginx.prev
-        fi
-
-        make install || { echo "make install failed. Sources kept in $SRC_DIR."; exit 1; }
+        make -j "$(nproc)"
+        make install
 
         # remove debugging symbols
         strip -s /usr/sbin/nginx
 
-        # systemd unit
-        if [[ ! -s /lib/systemd/system/nginx.service ]]; then
-            fetch "${REPO_RAW}/nginx.service" /lib/systemd/system/nginx.service \
-                || { echo "nginx.service download failed"; exit 1; }
-            systemctl daemon-reload
+        # Nginx installation from source does not add an init script for systemd and logrotate
+        # Using the official systemd script and logrotate conf from nginx.org
+        if [[ ! -e /lib/systemd/system/nginx.service ]]; then
+            cd /lib/systemd/system/ || exit 1
+            wget https://raw.githubusercontent.com/zadro/nginx-install/refs/heads/main/nginx.service
+            # Enable nginx start at boot
             systemctl enable nginx
         fi
 
-        # sites-* and conf.d folders
-        mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled /etc/nginx/conf.d
+        if [[ ! -e /etc/logrotate.d/nginx ]]; then
+            cd /etc/logrotate.d/ || exit 1
+            wget https://raw.githubusercontent.com/zadro/nginx-install/refs/heads/main/nginx -O nginx
+        fi
 
-        # Restart on the new binary. If it fails its test or does not
-        # start, put the previous binary back and start that.
+        # Nginx's cache directory is not created by default
+        if [[ ! -d /var/cache/nginx ]]; then
+            mkdir -p /var/cache/nginx
+        fi
+
+        # We add the sites-* folders as some use them.
+        if [[ ! -d /etc/nginx/sites-available ]]; then
+            mkdir -p /etc/nginx/sites-available
+        fi
+        if [[ ! -d /etc/nginx/sites-enabled ]]; then
+            mkdir -p /etc/nginx/sites-enabled
+        fi
+        if [[ ! -d /etc/nginx/conf.d ]]; then
+            mkdir -p /etc/nginx/conf.d
+        fi
+
+        # Restart Nginx
         systemctl unmask nginx
-        if nginx -t && systemctl restart nginx && systemctl is-active --quiet nginx; then
-            echo "nginx restarted on the new binary."
-            MODSEC_SWAPPED=n
-        else
-            echo "New binary failed to start."
-            restore_modsec
-            if [[ -x /usr/sbin/nginx.prev ]]; then
-                echo "Restoring the previous binary."
-                cp -a /usr/sbin/nginx.prev /usr/sbin/nginx
-                systemctl restart nginx
-            fi
-            echo "Sources kept in $SRC_DIR."
-            exit 1
-        fi
-
-        # CRS update. Brings the checkout to CRS_VER and refreshes
-        # crs-setup.conf from the matching example (local values live in
-        # crs-overrides.conf). If the configuration test fails, the previous
-        # CRS commit and crs-setup.conf are restored and nginx is reloaded.
-        if [[ "$CRS_MANAGED" == 'y' && -d ${CRS_DIR}/.git ]]; then
-            CRS_PREV=$(git -C ${CRS_DIR} rev-parse HEAD)
-            SETUP_BAK=""
-            if git -C ${CRS_DIR} fetch --quiet --depth 1 origin tag ${CRS_VER} \
-               && git -C ${CRS_DIR} checkout --quiet ${CRS_VER}; then
-                if ! cmp -s ${CRS_DIR}/crs-setup.conf.example ${MODSEC_DIR}/crs-setup.conf; then
-                    SETUP_BAK=${MODSEC_DIR}/crs-setup.conf.bak-$(date +%F-%H%M%S)
-                    cp -a ${MODSEC_DIR}/crs-setup.conf "$SETUP_BAK"
-                    cp ${CRS_DIR}/crs-setup.conf.example ${MODSEC_DIR}/crs-setup.conf
-                fi
-                if nginx -t && systemctl reload nginx; then
-                    echo "CRS is at ${CRS_VER}."
-                else
-                    echo "CRS ${CRS_VER} fails the configuration test. Restoring the previous CRS."
-                    git -C ${CRS_DIR} checkout --quiet "$CRS_PREV"
-                    [[ -n "$SETUP_BAK" ]] && cp -a "$SETUP_BAK" ${MODSEC_DIR}/crs-setup.conf
-                    nginx -t && systemctl reload nginx
-                    echo "Sources kept in $SRC_DIR."
-                    exit 1
-                fi
-            else
-                echo "Could not fetch or check out CRS ${CRS_VER} (local changes in ${CRS_DIR}?)."
-                git -C ${CRS_DIR} checkout --quiet "$CRS_PREV" 2>/dev/null
-                echo "Sources kept in $SRC_DIR."
-                exit 1
-            fi
-        fi
+        systemctl restart nginx
 
         # Block Nginx from being installed via APT
-        if grep -qE '^ID="?(debian|ubuntu)"?$' /etc/os-release 2>/dev/null
+        if [[ $(lsb_release -si) == "Debian" ]] || [[ $(lsb_release -si) == "Ubuntu" ]]
         then
             cd /etc/apt/preferences.d/ || exit 1
             echo -e "Package: nginx*\\nPin: release *\\nPin-Priority: -1" > nginx-block
         fi
 
-        # Build manifest: what went into this binary.
-        {
-            echo "built:      $(date '+%F %T %Z')"
-            echo "nginx:      ${NGINX_VER}"
-            if [[ "$SSL" = '2' ]]; then echo "openssl:    ${OPENSSL_VER} (source)"; else echo "openssl:    system $(openssl version | awk '{print $2}')"; fi
-            [[ "$MODSEC" = 'y' ]] && echo "libmodsec:  ${MODSEC_VER}"
-            [[ "$MODSEC" = 'y' ]] && echo "connector:  ${MODSEC_NGINX_VER}"
-            if [[ "$MODSEC" = 'y' ]]; then
-                if [[ "$CRS_MANAGED" = 'y' ]]; then
-                    echo "crs:        $(git -C ${CRS_DIR} describe --tags 2>/dev/null || echo unknown)"
-                else
-                    echo "crs:        not managed by this script (${MODSEC_DIR}/rules left as found)"
-                fi
-            fi
-            [[ "$BROTLI" = 'y' ]] && echo "brotli:     ${BROTLI_COMMIT}"
-            [[ "$GEOIP" = 'y' ]] && echo "geoip2:     ${GEOIP2_COMMIT} (libmaxminddb ${LIBMAXMINDDB_VER})"
-            [[ "$VTS" = 'y' ]] && echo "vts:        ${VTS_VER}"
-        } > "$MANIFEST"
-
         # Removing temporary Nginx and modules files
-        rm -rf "$SRC_DIR"
+        rm -r /usr/local/src/nginx
 
-        if grep -rqs '/opt/geoip' /etc/nginx; then
-            echo "NOTE: your nginx config still points at /opt/geoip, which is no longer"
-            echo "      updated. geoipupdate writes to /var/lib/GeoIP."
-        fi
-
-        echo "Installation done. Build manifest: $MANIFEST"
-        cat "$MANIFEST"
+        # Done!!
+        echo "Installation done."
     exit
     ;;
     2) # Uninstall Nginx
@@ -768,51 +418,35 @@ MODSECROT
         while [[ $RM_LOGS !=  "y" && $RM_LOGS != "n" ]]; do
             read -p "       Remove logs files ? [y/n]: " -e RM_LOGS
         done
-        while [[ $RM_CRS !=  "y" && $RM_CRS != "n" ]]; do
-            read -p "       Remove OWASP CRS from ${CRS_DIR} ? [y/n]: " -e RM_CRS
-        done
 
         # Stop Nginx
         systemctl stop nginx
 
-        # Removing Nginx files and modules files.
-        # /usr/sbin/nginx is named exactly, not globbed.
-        rm -rf "$SRC_DIR" \
-        /usr/sbin/nginx \
-        /usr/sbin/nginx.prev \
-        /usr/local/modsecurity.prev \
-        /usr/lib/nginx \
+        # Removing Nginx files and modules files
+        rm -r /usr/local/src/nginx \
+        /usr/sbin/nginx* \
         /etc/logrotate.d/nginx \
         /var/cache/nginx \
         /lib/systemd/system/nginx.service \
         /etc/systemd/system/multi-user.target.wants/nginx.service
 
-        systemctl daemon-reload
-
         # Remove conf files
         if [[ "$RM_CONF" = 'y' ]]; then
-            rm -rf /etc/nginx/
-            rm -f /etc/logrotate.d/modsecurity
+            rm -r /etc/nginx/
         fi
 
         # Remove logs
         if [[ "$RM_LOGS" = 'y' ]]; then
-            rm -rf /var/log/nginx
-            rm -f /var/log/modsec_audit.log*
-        fi
-
-        # Remove CRS. Kept separate from RM_CONF because the rules live
-        # outside /etc/nginx.
-        if [[ "$RM_CRS" = 'y' ]]; then
-            rm -rf ${CRS_DIR}
+            rm -r /var/log/nginx
         fi
 
         # Remove Nginx APT block
-        if grep -qE '^ID="?(debian|ubuntu)"?$' /etc/os-release 2>/dev/null
+        if [[ $(lsb_release -si) == "Debian" ]] || [[ $(lsb_release -si) == "Ubuntu" ]]
         then
-            rm -f /etc/apt/preferences.d/nginx-block
+            rm /etc/apt/preferences.d/nginx-block
         fi
 
+        # We're done !
         echo "Uninstallation done."
 
         exit
